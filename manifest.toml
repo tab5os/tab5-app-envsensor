@@ -1,4 +1,5 @@
-# The env-sensor example from tab5os.md, against M2's mock SHT3x on Port A.
+# The env-sensor example from tab5os.md: an SHT3x on Port A (real bus since M6;
+# the simulator mocks one at 0x44).
 id          = "com.tab5os.envsensor"
 name        = "Env sensor"
 version     = "1.0.0"
