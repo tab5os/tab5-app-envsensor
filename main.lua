@@ -1,5 +1,5 @@
--- Env sensor: reads an SHT3x on Port A every 2 s and keeps a log.
--- (M2: the sensor is the mock at porta 0x44; see tb.i2c.)
+-- Env sensor: reads an SHT3x (ENV III unit) on Port A every 2 s and keeps a log.
+-- On the device that's the real Port A bus; the simulator has a mock at 0x44.
 local ui    = require "tb.ui"
 local i2c   = require "tb.i2c"
 local timer = require "tb.timer"
@@ -15,7 +15,17 @@ end
 local sht = i2c.open("porta", 0x44)
 
 local function refresh()
-  local raw = sht:writeread({0x24, 0x00}, 6)
+  -- Single shot, no clock stretching: the result is ready ~15 ms later.
+  local ok, err = sht:write({0x24, 0x00})
+  local raw
+  if ok then
+    timer.sleep(20)
+    raw, err = sht:read(6)
+  end
+  if not raw then
+    s.status = "No sensor on Port A (" .. err .. "): plug an SHT3x unit into the Grove port"
+    return
+  end
   local t  = -45 + 175 * ((raw[1] << 8 | raw[2]) / 65535)
   local rh = 100 * ((raw[4] << 8 | raw[5]) / 65535)
   readings = readings + 1
