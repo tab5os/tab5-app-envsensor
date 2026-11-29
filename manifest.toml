@@ -2,13 +2,17 @@
 # the simulator mocks one at 0x44).
 id          = "com.tab5os.envsensor"
 name        = "Env sensor"
-version     = "1.0.0"
+version     = "2.0.0"
 min_os      = "0.2"
 entry       = "main.lua"
 orientation = "landscape"
-memory_mb   = 1
+memory_mb   = 2
 permissions = ["i2c:porta"]
 
 [[commands]]
 id    = "refresh"
 title = "Refresh reading"
+
+[[commands]]
+id    = "selfcheck"
+title = "Self-check"
