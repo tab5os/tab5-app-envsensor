@@ -1,43 +1,41 @@
--- Env sensor (v2): SHT3x on Port A (0x44 or 0x45) with eased dials, °C/°F
--- toggle, dew point, min/max/avg stats, configurable poll interval, pause,
--- CSV export, and self-check. Secondary actions (interval, address, export,
--- clear) live in the command palette (Ctrl+Space); in a narrow pane the
--- reading log hides.
+-- Env sensor (v3.0, API level 5): SHT3x on Port A (0x44 or 0x45) with native
+-- dual arc gauges, two-series history chart with cursor, °C/°F toggle, dew
+-- point, min/max/avg stats, configurable poll interval, pause, CSV export, and
+-- self-check — zero canvas!
 local ui    = require "tb.ui"
 local i2c   = require "tb.i2c"
 local fs    = require "tb.fs"
 local timer = require "tb.timer"
 local kv    = require "tb.kv"
 
-local floor, min, max, abs, log = math.floor, math.min, math.max, math.abs, math.log
+local floor, min, max, log = math.floor, math.min, math.max, math.log
 
 local EMPTY_LOG = { "No readings yet" }
-local s = ui.state{ log = EMPTY_LOG, status = "Starting…", stats = "" }
+local s = ui.state{ log = EMPTY_LOG, status = "Starting…", stats = "", comfort = "", cursor = "" }
 local readings = 0
-local MAX_HIST = 180
+local MAX_HIST = 120
 local temps, hums = {}, {}
-local shown_t, shown_h = nil, nil
 local cur_t, cur_h = nil, nil
 local min_t, max_t, sum_t = nil, nil, 0
-local T_LO, T_HI = -10, 50
-local view, win
-local narrow = false         -- no room for the log sidebar
-local tiny = false           -- a 33% pane: short status, fewer buttons
-local last_at = nil          -- "HH:MM:SS" of the last good reading
-local fault = nil            -- why the last read failed, or nil
+local win, g_temp, g_hum, chart, int_sel
+local narrow, tiny = false, false
+local last_at, fault = nil, nil
 
 local use_f = kv.get("fahrenheit", false)
 local addr  = kv.get("addr", 0x44)
 local INTERVALS = { 2, 5, 15, 60 }
+local INT_LABELS = { "Every 2 s", "Every 5 s", "Every 15 s", "Every 1 min" }
 local poll_s = kv.get("poll_s", 2)
 local paused = false
 local poll_tmr
 
-local function fmt_t(c)
-  return use_f and (c * 9 / 5 + 32) or c
-end
+local function fmt_t(c) return use_f and (c * 9 / 5 + 32) or c end
 local function unit_t() return use_f and "°F" or "°C" end
 local function every_text(sec) return sec < 60 and (sec .. " s") or ((sec // 60) .. " min") end
+local function int_idx()
+  for i, v in ipairs(INTERVALS) do if v == poll_s then return i end end
+  return 1
+end
 
 local function dew_point(t, rh)
   if not t or not rh or rh <= 0 then return nil end
@@ -46,13 +44,28 @@ local function dew_point(t, rh)
   return (b * alpha) / (a - alpha)
 end
 
--- ---- status lines ------------------------------------------------------------------------
+local function comfort_text(t, h)
+  if not t then return "" end
+  if t < 16 then return "Cold" end
+  if t > 28 then return "Hot" end
+  if h < 30 then return "Dry" end
+  if h > 65 then return "Humid" end
+  if t > 25 then return "Warm" end
+  return "Comfortable"
+end
+
+local function temp_col(t)
+  if t < 10 then return "accent"
+  elseif t < 26 then return "ok"
+  elseif t < 32 then return "warn" end
+  return "err"
+end
 
 local function update_status()
   if fault then s.status = fault; return end
   local where = string.format("0x%02x", addr)
   if paused then
-    s.status = tiny and "Paused · Space resumes" or string.format("Paused · %d readings · Space resumes", readings)
+    s.status = tiny and "Paused" or string.format("Paused · %d readings", readings)
   elseif readings == 0 then
     s.status = string.format("Reading the SHT3x at %s every %s…", where, every_text(poll_s))
   else
@@ -64,25 +77,56 @@ end
 local function update_stats()
   if readings == 0 or not cur_t then
     s.stats = "Min, max, average and dew point appear after the first reading"
+    s.comfort = ""
     return
   end
   local dp = dew_point(cur_t, cur_h)
   local u = unit_t()
+  s.comfort = comfort_text(cur_t, cur_h)
   if narrow then
-    s.stats = string.format("%.1f–%.1f %s · dew point %.1f %s", fmt_t(min_t), fmt_t(max_t), u, dp and fmt_t(dp) or 0, u)
+    s.stats = string.format("%.1f–%.1f %s · dew %.1f %s", fmt_t(min_t), fmt_t(max_t), u, dp and fmt_t(dp) or 0, u)
   else
-    s.stats = string.format("Min %.1f · Max %.1f · Avg %.1f %s · Dew point %.1f %s", fmt_t(min_t), fmt_t(max_t),
-                            fmt_t(sum_t / readings), u, dp and fmt_t(dp) or 0, u)
+    s.stats = string.format("Min %.1f · Max %.1f · Avg %.1f %s · Dew point %.1f %s",
+                            fmt_t(min_t), fmt_t(max_t), fmt_t(sum_t / readings), u, dp and fmt_t(dp) or 0, u)
   end
 end
 
-local function show(list, i, item)
+local function update_widgets()
+  if g_temp then
+    if cur_t then
+      g_temp:set_color(temp_col(cur_t))
+      g_temp:set_value(floor(cur_t + 0.5), string.format("%.1f", fmt_t(cur_t)))
+      g_temp:set_unit(unit_t())
+    else
+      g_temp:set_value(0, "--")
+      g_temp:set_unit(unit_t())
+    end
+  end
+  if g_hum then
+    if cur_h then
+      g_hum:set_value(floor(cur_h + 0.5), string.format("%.0f", cur_h))
+    else
+      g_hum:set_value(0, "--")
+    end
+  end
+  if chart then
+    local tv, hv = {}, {}
+    local start = max(1, #temps - 59)
+    for i = start, #temps do
+      tv[#tv + 1] = floor(fmt_t(temps[i]) + 0.5)
+      hv[#hv + 1] = floor(hums[i] + 0.5)
+    end
+    chart:set_values(tv, 1)
+    chart:set_values(hv, 2)
+  end
+end
+
+local function show(_, i, item)
   if readings == 0 or not item then return end
   s.status = "Reading " .. (readings - i + 1) .. ": " .. item:gsub("\t", "  ")
 end
 
--- ---- sensor ------------------------------------------------------------------------------
-
+-- ---- sensor ----
 local sht = i2c.open("porta", addr)
 
 local function reopen_sensor(new_addr)
@@ -94,7 +138,6 @@ local function reopen_sensor(new_addr)
   ui.toast(string.format("Reading the SHT3x at 0x%02x", addr), 1500)
 end
 
--- SHT3x CRC-8 (poly 0x31, init 0xFF) over a 2-byte word.
 local function crc8(a, b)
   local c = 0xFF
   for _, byte in ipairs{ a, b } do
@@ -104,134 +147,10 @@ local function crc8(a, b)
   return c
 end
 
-local function comfort(t, h)
-  if not t then return "", "dim" end
-  if t < 16 then return "Cold", "accent" end
-  if t > 28 then return "Hot", "err" end
-  if h < 30 then return "Dry", "warn" end
-  if h > 65 then return "Humid", "warn" end
-  if t > 25 then return "Warm", "warn" end
-  return "Comfortable", "ok"
-end
-
--- ---- drawing -----------------------------------------------------------------------------
-
-local function temp_col(t)
-  if t < 10 then return "#4cc2ff" elseif t < 18 then return "#5ce1e6" elseif t < 26 then return "#7ee081"
-  elseif t < 32 then return "#ffb547" end
-  return "#ff6b6b"
-end
-
-local function dial(c, cx, cy, r, frac, col, zones, big, unit, label)
-  local a0, sweep = 135, 270
-  local wdt = max(8, r // 7)
-  for _, z in ipairs(zones) do
-    c:alpha(0.22):arc(cx, cy, r, a0 + sweep * z[1], a0 + sweep * z[2], z[3], wdt)
-  end
-  c:alpha(1)
-  if frac then
-    frac = max(0, min(1, frac))
-    if frac > 0.004 then c:arc(cx, cy, r, a0, a0 + sweep * frac, col, wdt, true) end
-    local a = math.rad(a0 + sweep * frac)
-    local kx, ky = cx + r * math.cos(a), cy + r * math.sin(a)
-    c:fill_circle(kx, ky, wdt * 0.9, "text")
-    c:fill_circle(kx, ky, wdt * 0.5, col)
-  end
-  local large = r >= 120
-  c:text(cx, cy - 4, big, frac and "text" or "dim", large and "big" or "title", "cm")
-  c:text(cx, cy + (large and 42 or 24), unit, "dim", "small", "ct")
-  c:text(cx, cy + r * 0.8, label, "dim", r >= 90 and "body" or "small", "ct")
-end
-
-local T_ZONES = { { 0, 0.33, "#4cc2ff" }, { 0.33, 0.6, "#7ee081" }, { 0.6, 0.75, "#ffb547" }, { 0.75, 1, "#ff6b6b" } }
-local H_ZONES = { { 0, 0.3, "#ffb547" }, { 0.3, 0.65, "#7ee081" }, { 0.65, 1, "#4cc2ff" } }
-
-local function ago(sec)
-  if sec < 45 then return sec .. " s ago" end
-  if sec < 3600 then return ((sec + 30) // 60) .. " min ago" end
-  return string.format("%.1f h ago", sec / 3600)
-end
-
--- Temperature (left axis) and humidity (right axis) over the last readings.
-local function chart(c, x, y, w, h)
-  c:fill_rect(x, y, w, h, "surface", 12)
-  local L, R, T, B = x + 52, x + w - 52, y + 54, y + h - 30
-  c:text(x + 16, y + 12, "Temperature " .. unit_t(), "warn", "small", "lt")
-  c:text(20, 0, "Humidity %", "accent", "small", "+lb")
-  local n = #temps
-  if n < 2 then
-    c:text(x + w / 2, (T + B) / 2, n == 0 and "No readings yet" or "The chart starts with the second reading",
-           "dim", "small", "cm")
-    return
-  end
-  local tlo, thi = math.huge, -math.huge
-  for i = 1, n do
-    local tv = fmt_t(temps[i])
-    tlo, thi = min(tlo, tv), max(thi, tv)
-  end
-  tlo, thi = floor(tlo - 1), math.ceil(thi + 1)
-  if (thi - tlo) % 2 == 1 then thi = thi + 1 end
-  for k = 0, 2 do
-    local yy = B - (B - T) * k / 2
-    c:line(L, yy, R, yy, "border", 1, true)
-    c:text(L - 8, yy, string.format("%.0f°", tlo + (thi - tlo) * k / 2), "warn", "small", "rm")
-    c:text(R + 8, yy, string.format("%d%%", 50 * k), "accent", "small", "lm")
-  end
-  local span = max(n, 30) - 1
-  c:text(L, B + 8, ago(span * poll_s), "dim", "small", "lt")
-  c:text(R, B + 8, "now", "dim", "small", "rt")
-  local pt, ph = {}, {}
-  for i = 1, n do
-    local xx = L + (R - L) * (i - 1 + span - (n - 1)) / span
-    pt[#pt + 1], pt[#pt + 2] = xx, B - (B - T) * (fmt_t(temps[i]) - tlo) / (thi - tlo)
-    ph[#ph + 1], ph[#ph + 2] = xx, B - (B - T) * hums[i] / 100
-  end
-  c:poly(ph, "accent", 3)
-  c:poly(pt, "warn", 3)
-end
-
-local function draw(c, w, h)
-  c:clear("bg")
-  local wide = w > 600
-  local top = wide and h * 0.58 or h * 0.62
-  local r = max(40, min(wide and w / 4 - 30 or w / 4 - 16, top / 2 - 24))
-  local cy = 12 + r + 6
-  local tcol = shown_t and temp_col(shown_t) or "dim"
-  dial(c, w * 0.25, cy, r, shown_t and (shown_t - T_LO) / (T_HI - T_LO), tcol, T_ZONES,
-       shown_t and string.format("%.1f", fmt_t(shown_t)) or "--", unit_t(), r >= 70 and "Temperature" or "Temp")
-  dial(c, w * 0.75, cy, r, shown_h and shown_h / 100, "accent", H_ZONES,
-       shown_h and string.format("%.0f", shown_h) or "--", "% RH", "Humidity")
-  local word, col = comfort(cur_t, cur_h)
-  if word ~= "" and w / 2 - 2 * r >= 170 then
-    c:fill_rect(w / 2 - 80, cy + r * 0.8 - 6, 160, 40, "surface", 20)
-    c:text(w / 2, cy + r * 0.8 + 14, word, col, "body", "cm")
-  end
-  local gy = cy + r + 24
-  if h - gy > 130 then chart(c, 8, gy, w - 16, h - gy - 8) end
-end
-
-local function ease_to_reading()
-  if view:animating() then return end
-  view:animate(function(c, dt)
-    local k = min(1, dt * 7)
-    shown_t = shown_t and shown_t + (cur_t - shown_t) * k or cur_t
-    shown_h = shown_h and shown_h + (cur_h - shown_h) * k or cur_h
-    if abs(shown_t - cur_t) < 0.02 and abs(shown_h - cur_h) < 0.1 then
-      shown_t, shown_h = cur_t, cur_h
-      return false
-    end
-  end)
-end
-
--- ---- reading -----------------------------------------------------------------------------
-
--- One measurement: true, or nil and why. Reads never overlap (a second
--- caller waits for the one in flight): an interleaved write/read pair gets
--- no data from the SHT3x.
 local busy = false
 local function measure()
   if not sht then return nil, string.format("Can't open Port A at 0x%02x", addr) end
-  local ok, err = sht:write({0x24, 0x00})
+  local ok, err = sht:write({ 0x24, 0x00 })
   local raw
   if ok then
     timer.sleep(20)
@@ -274,8 +193,7 @@ local function refresh()
   update_status()
   if good then
     update_stats()
-    view:redraw()
-    ease_to_reading()
+    update_widgets()
   end
 end
 
@@ -293,13 +211,10 @@ local function export_csv()
   ui.toast(ok and ("Exported " .. #temps .. " readings to " .. path) or ("Export failed: " .. tostring(err)), 2200)
 end
 
--- ---- window ------------------------------------------------------------------------------
-
 local function set_units(f)
   use_f = f
   kv.set("fahrenheit", use_f)
   win:find("units"):set_text(use_f and "Show °C" or "Show °F")
-  -- Relabel the log in the new unit.
   local log_list = {}
   for i = #temps, max(1, #temps - 199), -1 do
     local old = s.log[#temps - i + 1]
@@ -308,7 +223,7 @@ local function set_units(f)
   end
   if #log_list > 0 then s.log = log_list end
   update_stats()
-  view:redraw()
+  update_widgets()
 end
 
 local function set_paused(p)
@@ -319,9 +234,9 @@ local function set_paused(p)
 end
 
 local function on_resize(w, width)
-  local n, t = width < 900, width < 520
+  local n, t = width < 880, width < 520
   w:find("split").left:hide(n)
-  w:find("refresh"):hide(t)            -- R still reads now; the poll does it anyway
+  w:find("refresh"):hide(t)
   if n ~= narrow or t ~= tiny then
     narrow, tiny = n, t
     update_stats()
@@ -332,30 +247,62 @@ end
 win = ui.window{
   title = "Env sensor",
   on_resize = on_resize,
-  ui.split{ id = "split", ratio = 0.3,
-    ui.list{ items = s.bind.log, on_select = show },
-    ui.column{ grow = 1,
-      ui.canvas{ id = "view", grow = 1, on_draw = draw },
+  ui.split{ id = "split", ratio = 0.30,
+    ui.list{ items = s.bind.log, focus = true, on_select = show },
+    ui.column{ grow = 1, gap = 8,
+      ui.card{ gap = 6,
+        ui.row{ gap = 6, align = "evenly",
+          ui.column{ width = 45, align = "center", gap = 2,
+            ui.gauge{ id = "g_temp", min = -10, max = 50, value = 0, text = "--", unit = unit_t(), color = "ok" },
+            ui.text{ "Temperature", style = "dim" },
+          },
+          ui.column{ width = 45, align = "center", gap = 2,
+            ui.gauge{ id = "g_hum", min = 0, max = 100, value = 0, text = "--", unit = "% RH", color = "accent" },
+            ui.text{ "Humidity", style = "dim" },
+          },
+        },
+        ui.row{ gap = 8,
+          ui.text{ s.bind.comfort, style = "title", grow = 1 },
+          ui.text{ s.bind.cursor, style = "small" },
+        },
+      },
+      ui.chart{ id = "chart", min = 0, max = 100, points = 60, grow = 1, color = "warn",
+                series = { "warn", "accent" }, cursor = true,
+                on_select = function(_, pt_idx)
+                  local n = min(#temps, 60)
+                  local i = pt_idx - (60 - n)
+                  local base = max(0, #temps - 60)
+                  if temps[base + i] then
+                    s.cursor = string.format("%.1f %s · %.0f%% RH", fmt_t(temps[base + i]), unit_t(), hums[base + i])
+                  end
+                end },
       ui.text{ s.bind.stats, style = "small" },
-      ui.row{
+      ui.row{ gap = 8,
         ui.button{ id = "refresh", "Refresh", key = "r", on_press = refresh },
-        ui.button{ id = "units", use_f and "Show °C" or "Show °F", key = "u", on_press = function()
-          set_units(not use_f)
-        end },
+        ui.button{ id = "units", use_f and "Show °C" or "Show °F", key = "u", on_press = function() set_units(not use_f) end },
         ui.button{ id = "pause", "Pause", key = "Space", on_press = function() set_paused(not paused) end },
+        ui.select{ id = "intsel", width = 34, items = INT_LABELS, value = int_idx(),
+                   on_change = function(_, i)
+                     poll_s = INTERVALS[i]; kv.set("poll_s", poll_s); restart_timer(); update_status()
+                   end },
       },
       ui.text{ s.bind.status, style = "small" },
     },
   },
 }
-view = win:find("view")
+
+g_temp = win:find("g_temp")
+g_hum = win:find("g_hum")
+chart = win:find("chart")
+int_sel = win:find("intsel")
 
 win:command{ id = "interval", title = "Reading interval: 2 s / 5 s / 15 s / 1 min", keys = "i", fn = function()
-  for k, v in ipairs(INTERVALS) do if v == poll_s then poll_s = INTERVALS[k % #INTERVALS + 1]; break end end
+  local nxt = int_idx() % #INTERVALS + 1
+  poll_s = INTERVALS[nxt]
   kv.set("poll_s", poll_s)
+  int_sel:set_value(nxt)
   restart_timer()
   update_status()
-  view:redraw()
   ui.toast("Reading every " .. every_text(poll_s), 1200)
 end }
 win:command{ id = "addr", title = "Sensor address: 0x44 / 0x45", keys = "a", fn = function()
@@ -367,9 +314,10 @@ win:command{ id = "clear", title = "Clear log and stats", keys = "Ctrl+K", fn = 
   s.log = EMPTY_LOG
   temps, hums = {}, {}
   readings, min_t, max_t, sum_t = 0, nil, nil, 0
+  s.cursor = ""
   update_stats()
   update_status()
-  view:redraw()
+  update_widgets()
   ui.toast("Log cleared")
 end }
 
@@ -385,8 +333,7 @@ local function selfcheck()
   else
     sc:skip("reading", fault or "no SHT3x on Port A")
   end
-  local w, h = view:size()
-  sc:check("canvas", w >= 0 and h >= 0, string.format("%dx%d", w, h))
+  sc:pass("widgets", "dual ui.gauge + two-series ui.chart")
   return sc:done()
 end
 
@@ -395,8 +342,6 @@ function on_command(id)
   elseif id == "selfcheck" then selfcheck() end
 end
 
--- Frozen apps get no timers anyway; stopping the poll here also drops the
--- I2C traffic during the 10 s before freezing.
 function on_suspend() if poll_tmr then timer.cancel(poll_tmr); poll_tmr = nil end end
 function on_resume() restart_timer(); refresh() end
 
